@@ -7,16 +7,16 @@
 #include <chrono>
 #include <random>
 #include <atomic>
+#include <algorithm>
 
 #include "energy_monitor.h"
 
-// Пакет данных от станции мониторинга
 struct DataPacket {
-    int id;          // идентификатор пакета
-    int stationId;   // станция-источник
-    int priority;    // чем меньше, тем выше приоритет
-    bool critical;   // критически важная информация
-    int processTime; // "время" обработки в секундах
+    int id;
+    int stationId;
+    int priority;
+    bool critical;
+    int processTime;
 };
 
 struct DataCompare {
@@ -44,9 +44,12 @@ std::atomic<bool> emergencyMode{false};
 std::atomic<int> currentHandlers{BASE_HANDLERS};
 
 bool stationsFinished = false;
+std::atomic<bool> stopServer{false};
+std::vector<std::thread> serverThreads;
+std::mutex threadsMutex;
 
 void server_worker(int id) {
-    while (true) {
+    while (!stopServer) {
         DataPacket packet{};
         bool hasPacket = false;
 
@@ -56,7 +59,7 @@ void server_worker(int id) {
                 packet = dataQueue.top();
                 dataQueue.pop();
                 hasPacket = true;
-            } else if (stationsFinished) {
+            } else if (stationsFinished && dataQueue.empty()) {
                 break;
             }
         }
@@ -66,12 +69,11 @@ void server_worker(int id) {
             continue;
         }
 
-        if (emergencyMode && !packet.critical && packet.priority > 1) {
+        if (emergencyMode && !packet.critical && packet.priority > 2) {
             std::lock_guard<std::mutex> outLock(outputMutex);
             std::cout << "[SERVER " << id << "] Отброшен пакет " << packet.id
-                      << " со станции " << packet.stationId
-                      << " (priority=" << packet.priority
-                      << ", critical=" << (packet.critical ? "yes" : "no") << ")\n";
+                      << " (станция " << packet.stationId
+                      << ", приоритет " << packet.priority << ")\n";
             continue;
         }
 
@@ -80,52 +82,93 @@ void server_worker(int id) {
         {
             std::lock_guard<std::mutex> outLock(outputMutex);
             std::cout << "[SERVER " << id << "] Обработка пакета " << packet.id
-                      << " со станции " << packet.stationId
-                      << " (priority=" << packet.priority
-                      << ", critical=" << (packet.critical ? "yes" : "no")
-                      << ", time=" << packet.processTime << ")\n";
+                      << " (станция " << packet.stationId
+                      << ", приоритет=" << packet.priority
+                      << ", критич=" << (packet.critical ? "да" : "нет")
+                      << ", время=" << packet.processTime << ")\n";
         }
 
         std::this_thread::sleep_for(std::chrono::seconds(packet.processTime));
 
         {
             std::lock_guard<std::mutex> outLock(outputMutex);
-            std::cout << "[SERVER " << id << "] Завершена обработка пакета "
-                      << packet.id << "\n";
+            std::cout << "[SERVER " << id << "] Завершена обработка пакета " << packet.id << "\n";
         }
 
         handlerSem.release();
     }
+
+    std::lock_guard<std::mutex> outLock(outputMutex);
+    std::cout << "[SERVER " << id << "] завершил работу.\n";
 }
 
 void load_monitor() {
     while (!stationsFinished || !dataQueue.empty()) {
-        size_t size;
+        size_t queueSize;
         {
             std::lock_guard<std::mutex> lock(queueMutex);
-            size = dataQueue.size();
+            queueSize = dataQueue.size();
         }
 
-        if (size > 8 && currentHandlers.load() < MAX_HANDLERS) {
-            int old = currentHandlers.load();
-            int diff = MAX_HANDLERS - old;
-            currentHandlers.store(MAX_HANDLERS);
-            handlerSem.release(diff);
+        int oldHandlers = currentHandlers.load();
+        int newHandlers = oldHandlers;
+
+        if (queueSize > 8 && oldHandlers < MAX_HANDLERS) {
+            newHandlers = std::min(MAX_HANDLERS, oldHandlers + 2);
+        } else if (queueSize < 3 && oldHandlers > BASE_HANDLERS) {
+            newHandlers = std::max(BASE_HANDLERS, oldHandlers - 1);
+        }
+
+        if (newHandlers != oldHandlers) {
+            {
+                std::lock_guard<std::mutex> lock(threadsMutex);
+                int diff = newHandlers - oldHandlers;
+                if (diff > 0) {
+                    for (int i = 0; i < diff; ++i) {
+                        int threadId = oldHandlers + i + 1;
+                        serverThreads.emplace_back(server_worker, threadId);
+                    }
+                    handlerSem.release(diff);
+                } else if (diff < 0) {
+                    for (int i = 0; i < -diff; ++i) {
+                        handlerSem.acquire();
+                    }
+                }
+                currentHandlers.store(newHandlers);
+            }
 
             std::lock_guard<std::mutex> outLock(outputMutex);
-            std::cout << "[ADAPT] Высокая нагрузка, включаем дополнительные обработчики. "
-                         "Теперь их " << MAX_HANDLERS << ".\n";
+            std::cout << "[ADAPT] Изменено количество обработчиков: "
+                      << oldHandlers << " -> " << newHandlers << "\n";
         }
 
-        if (size > 12 && !emergencyMode.load()) {
+        if (queueSize > 12 && !emergencyMode.load()) {
             emergencyMode.store(true);
             std::lock_guard<std::mutex> outLock(outputMutex);
-            std::cout << "[EMERGENCY] Авария в энергосети. "
-                         "Низкоприоритетные данные будут отбрасываться.\n";
+            std::cout << "[EMERGENCY] Авария в энергосети! "
+                         "Низкоприоритетные данные отбрасываются.\n";
+        } else if (queueSize < 5 && emergencyMode.load()) {
+            emergencyMode.store(false);
+            std::lock_guard<std::mutex> outLock(outputMutex);
+            std::cout << "[EMERGENCY] Авария снята, возврат к нормальному режиму.\n";
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
+
+    stopServer = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    {
+        std::lock_guard<std::mutex> lock(threadsMutex);
+        for (auto& th : serverThreads) {
+            if (th.joinable()) th.join();
+        }
+        serverThreads.clear();
+    }
+
+    std::lock_guard<std::mutex> outLock(outputMutex);
+    std::cout << "[MONITOR] Монитор нагрузки завершил работу.\n";
 }
 
 void station_thread(int stationId, int packetsCount) {
@@ -167,13 +210,14 @@ void run_energy_monitor() {
         stations.emplace_back(station_thread, i, 5);
     }
 
-    std::thread monitor(load_monitor);
-
-    std::vector<std::thread> servers;
-    servers.reserve(3);
-    for (int i = 0; i < 3; ++i) {
-        servers.emplace_back(server_worker, i + 1);
+    {
+        std::lock_guard<std::mutex> lock(threadsMutex);
+        for (int i = 0; i < BASE_HANDLERS; ++i) {
+            serverThreads.emplace_back(server_worker, i + 1);
+        }
     }
+
+    std::thread monitor(load_monitor);
 
     for (auto& st : stations) {
         st.join();
@@ -181,13 +225,8 @@ void run_energy_monitor() {
 
     stationsFinished = true;
 
-    for (auto& sv : servers) {
-        sv.join();
-    }
-
     monitor.join();
 
     std::lock_guard<std::mutex> outLock(outputMutex);
     std::cout << "Все данные энергомониторинга обработаны.\n";
 }
-
